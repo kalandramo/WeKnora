@@ -227,23 +227,26 @@ incoming.ThreadID = threadID
 |---|---|---|
 | US-001 / FR-002 / FR-004 | `internal/im/feishu/longconn_test.go` 断言四种消息类型的 `ThreadID` 等于事件 `thread_id` | `go test ./internal/im/feishu/... -run 'TestConvertEventThreadID' -count=1` |
 | US-001 / FR-003 | 同一测试文件中的回退用例，断言 `thread_id` 为空时取 `message_id` | 同上 |
-| US-001 / FR-009 | `internal/im/session_resolution_test.go` 断言不同 `ThreadID` 解析出不同 `ChannelSession.ID` | `go test ./internal/im/... -run 'TestResolveThreadSession' -count=1` |
+| US-001 / FR-009 | `internal/im/session_resolution_test.go` 的 `TestResolveThreadSessionFeishuTopicIDs` 断言不同 `ThreadID` 解析出不同 `ChannelSession.ID` | `go test ./internal/im/... -run 'TestResolveThreadSession' -count=1` |
 | US-002 / FR-009 | 同一测试文件断言相同 `ThreadID` 复用同一映射 | 同上 |
 | US-003 / FR-009 | `internal/im/session_resolution_test.go` 断言 `user` 模式键不含话题维度 | `go test ./internal/im/... -count=1` |
 | FR-005 / FR-006 | 代码评审核对字段注释与webhook回调通道实现未被改动 | `git diff -- internal/im/adapter.go internal/im/feishu/adapter.go` |
 | FR-007 | 核对升级指南簇 J 存在且含冲突与升级检查项 | `grep -n '簇 J' watsons定制能力清单-升级指南.md` |
-| C4 / C5 | 架构自检与全量门禁 | `python <skills_root>/go-gate/scripts/check-arch.py --root . --verify --all`；`bash <skills_root>/go-gate/scripts/gate.sh --root . --json --require-arch` |
+| C4 / C5 | 架构自检与可执行范围门禁 | `python <skills_root>/go-gate/scripts/check-arch.py --root . --verify --all`；`go vet ./internal/im/...`。全量 `go build ./...` / `go vet ./...` 在 Windows 因 duckdb cgo 缺 pthread 与 `sqlite3.h` 缺失不可执行，按用户决定不跑完整测试，留 Linux CI 补验 |
 
 ## 实施计划
 
-1. 单点写入 `ThreadID` 与字段注释更新（同一提交）。
-2. 增加长连接转换测试与会话解析测试（同一提交或紧随其后）。
-3. 运行单测与门禁，确认 C1–C5。
-4. 更新升级指南簇 J，回填提交哈希。
-5. 按 dev 流程阶段 7 对账本文档与实现；不推送、不合并。
+1. 前置：修复基线遗留测试问题——`longconn_test.go` 中 4 处旧签名调用补 `botOpenID`；`session_resolution_test.go` 的 `file://` URI 改用 `filepath.ToSlash`。不修则包无法编译或测试无法运行。
+2. 单点写入 `ThreadID` 与字段注释更新（同一提交）。
+3. 增加长连接转换测试与会话解析测试（同一提交或紧随其后）。
+4. 运行定向单测、IM 包静态检查与架构门禁，确认 C1–C5；全量构建交 Linux CI。
+5. 更新升级指南簇 J，提交哈希见 `.dev/results.tsv` 的 keep 行。
+6. 按 dev 流程阶段 7 对账本文档与实现；不推送、不合并。
 
 ## 开放问题与风险
 
 - 飞书话题首条事件是否始终携带 `thread_id` 需在实现阶段用真实事件验证；若不携带，回退规则会使首条消息与后续回复落入不同会话。该风险通过回退用例与现网日志观察兜底。
 - 长连接 SDK 的消息字段为指针类型，必须使用已有 `ptrStr` 辅助函数读取，避免解引用空指针。
 - 切换接入通道造成的会话断裂无法在数据层自动修复，需在部署说明中明确告知运维。
+
+> 实现后同步（2026-11-30）：feishu-longconn-threadid（feature），3 条偏差已更新。
