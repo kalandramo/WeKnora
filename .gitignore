@@ -4,6 +4,7 @@
 !.env.example
 !.gitignore
 !.github/
+!.arch.json
 
 # 敏感文件
 *.pem

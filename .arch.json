@@ -1,0 +1,73 @@
+{
+  "layers": {
+    "foundation": [
+      "github.com/Tencent/WeKnora/internal/types",
+      "github.com/Tencent/WeKnora/internal/models",
+      "github.com/Tencent/WeKnora/internal/common",
+      "github.com/Tencent/WeKnora/internal/errors",
+      "github.com/Tencent/WeKnora/internal/logger",
+      "github.com/Tencent/WeKnora/internal/utils",
+      "github.com/Tencent/WeKnora/internal/config",
+      "github.com/Tencent/WeKnora/internal/envfile",
+      "github.com/Tencent/WeKnora/internal/tracing",
+      "github.com/Tencent/WeKnora/internal/metrics",
+      "github.com/Tencent/WeKnora/internal/assets",
+      "github.com/Tencent/WeKnora/docs",
+      "github.com/Tencent/WeKnora/website-docs",
+      "github.com/Tencent/WeKnora/internal/ipclass",
+      "github.com/Tencent/WeKnora/internal/sourceloc",
+      "github.com/Tencent/WeKnora/internal/storageallowlist",
+      "github.com/Tencent/WeKnora/internal/productdocs",
+      "github.com/Tencent/WeKnora/internal/textconv",
+      "github.com/Tencent/WeKnora/internal/searchutil",
+      "github.com/Tencent/WeKnora/internal/embedpolicy",
+      "github.com/Tencent/WeKnora/internal/ratelimit",
+      "github.com/Tencent/WeKnora/internal/reranking",
+      "github.com/Tencent/WeKnora/internal/filetransport",
+      "github.com/Tencent/WeKnora/internal/database",
+      "github.com/Tencent/WeKnora/internal/event",
+      "github.com/Tencent/WeKnora/docreader",
+      "github.com/Tencent/WeKnora/packages/dsh-weknora/contract"
+    ],
+    "platform": [
+      "github.com/Tencent/WeKnora/internal/agent",
+      "github.com/Tencent/WeKnora/internal/application",
+      "github.com/Tencent/WeKnora/internal/im",
+      "github.com/Tencent/WeKnora/internal/infrastructure",
+      "github.com/Tencent/WeKnora/internal/datasource",
+      "github.com/Tencent/WeKnora/internal/sandbox",
+      "github.com/Tencent/WeKnora/internal/localsandbox",
+      "github.com/Tencent/WeKnora/internal/mcp",
+      "github.com/Tencent/WeKnora/internal/mcpserver",
+      "github.com/Tencent/WeKnora/internal/automation",
+      "github.com/Tencent/WeKnora/internal/background",
+      "github.com/Tencent/WeKnora/internal/browserskill",
+      "github.com/Tencent/WeKnora/internal/runtime",
+      "github.com/Tencent/WeKnora/internal/stream",
+      "github.com/Tencent/WeKnora/internal/modelcontext",
+      "github.com/Tencent/WeKnora/internal/storageurl"
+    ],
+    "transport": [
+      "github.com/Tencent/WeKnora/internal/handler",
+      "github.com/Tencent/WeKnora/internal/router",
+      "github.com/Tencent/WeKnora/internal/middleware"
+    ],
+    "assembly": [
+      "github.com/Tencent/WeKnora/internal/container",
+      "github.com/Tencent/WeKnora/cmd",
+      "github.com/Tencent/WeKnora/tests",
+      "github.com/Tencent/WeKnora/scripts"
+    ]
+  },
+  "allow": {
+    "foundation": [],
+    "platform": ["foundation"],
+    "transport": ["platform", "foundation"],
+    "assembly": ["transport", "platform", "foundation"]
+  },
+  "forbid": [],
+  "ignore": ["github.com/Tencent/WeKnora/third_party"],
+  "strict": {
+    "require_layer_under": ["github.com/Tencent/WeKnora/internal/im"]
+  }
+}

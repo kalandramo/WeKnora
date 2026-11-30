@@ -231,7 +231,7 @@ func TestConvertTextEventMarksAtAll(t *testing.T) {
 		ChatType:    strPtr("group"),
 	}
 
-	got := convertTextEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message")
+	got := convertTextEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message", "ou_bot")
 	if got == nil {
 		t.Fatal("convertTextEvent() returned nil")
 	}
@@ -258,7 +258,7 @@ func TestConvertTextEventWithoutAtAllIsNotMarked(t *testing.T) {
 				MessageType: strPtr("text"),
 				ChatType:    strPtr("group"),
 			}
-			got := convertTextEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message")
+			got := convertTextEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message", "ou_bot")
 			if got == nil {
 				t.Fatal("convertTextEvent() returned nil")
 			}
@@ -279,7 +279,7 @@ func TestConvertPostEventMarksAtAll(t *testing.T) {
 		ChatType:    strPtr("group"),
 	}
 
-	got := convertPostEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message")
+	got := convertPostEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message", "ou_bot")
 	if got == nil {
 		t.Fatal("convertPostEvent() returned nil")
 	}
@@ -304,7 +304,7 @@ func TestConvertPostEventUserMentionIsNotAtAll(t *testing.T) {
 		ChatType:    strPtr("group"),
 	}
 
-	got := convertPostEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message")
+	got := convertPostEvent(RegionFeishu, msg, "ou_user", "oc_group", im.ChatTypeGroup, "om_message", "ou_bot")
 	if got == nil {
 		t.Fatal("convertPostEvent() returned nil")
 	}
@@ -353,5 +353,64 @@ func TestConvertEventKeepsAtAllAlongsideSenderType(t *testing.T) {
 	}
 	if got.Extra[im.SenderTypeExtraKey] != im.SenderTypeUser {
 		t.Fatalf("sender_type = %q, want %q", got.Extra[im.SenderTypeExtraKey], im.SenderTypeUser)
+	}
+}
+
+func TestConvertEventThreadID(t *testing.T) {
+	tests := []struct {
+		name     string
+		msgType  string
+		content  string
+		threadID *string
+		want     string
+	}{
+		{
+			name: "text uses the feishu topic id", msgType: "text",
+			content: `{"text":"hello"}`, threadID: stringPtr("omt_topic"), want: "omt_topic",
+		},
+		{
+			name: "file uses the feishu topic id", msgType: "file",
+			content: `{"file_key":"file-key","file_name":"a.txt"}`, threadID: stringPtr("omt_topic"), want: "omt_topic",
+		},
+		{
+			name: "image uses the feishu topic id", msgType: "image",
+			content: `{"image_key":"image-key"}`, threadID: stringPtr("omt_topic"), want: "omt_topic",
+		},
+		{
+			name: "post uses the feishu topic id", msgType: "post",
+			content:  `{"title":"hello","content":[[{"tag":"text","text":"body"}]]}`,
+			threadID: stringPtr("omt_topic"), want: "omt_topic",
+		},
+		{
+			name: "missing topic id falls back to the message id", msgType: "text",
+			content: `{"text":"hello"}`, want: "om_message",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			event := &larkim.P2MessageReceiveV1{
+				Event: &larkim.P2MessageReceiveV1Data{
+					Message: &larkim.EventMessage{
+						MessageType: stringPtr(tt.msgType),
+						ChatType:    stringPtr("p2p"),
+						ChatId:      stringPtr("oc_chat"),
+						MessageId:   stringPtr("om_message"),
+						ThreadId:    tt.threadID,
+						Content:     stringPtr(tt.content),
+					},
+					Sender: &larkim.EventSender{
+						SenderId: &larkim.UserId{OpenId: stringPtr("ou_sender")},
+					},
+				},
+			}
+			got := convertEvent(RegionFeishu, "ou_bot", event)
+			if got == nil {
+				t.Fatal("convertEvent() returned nil")
+			}
+			if got.ThreadID != tt.want {
+				t.Fatalf("ThreadID = %q, want %q", got.ThreadID, tt.want)
+			}
+		})
 	}
 }

@@ -231,6 +231,15 @@ func convertEvent(region Region, botOpenID string, event *larkim.P2MessageReceiv
 			incoming.Extra = make(map[string]string, 1)
 		}
 		incoming.Extra[im.SenderTypeExtraKey] = senderType
+
+		// Feishu topics have their own ID ("omt_..."). Use it so each topic
+		// maps to one session on the long-connection path; non-topic events
+		// fall back to the message ID and remain non-empty.
+		threadID := ptrStr(msg.ThreadId)
+		if threadID == "" {
+			threadID = messageID
+		}
+		incoming.ThreadID = threadID
 	}
 	return incoming
 }

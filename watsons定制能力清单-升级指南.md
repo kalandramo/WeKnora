@@ -4,6 +4,7 @@
 > 本文不提交 issue / PR，仅作内部升级参考。
 > **2026-11-12 增补**：新增簇 H（Qwen chat template 兼容，模型级可选开关，提交 `872a93c55`）。
 > **2026-11-13 增补**：① 簇 H 新增「Helm 部署落地说明」小节（明确 `config/models.json` 是文件非数据库；UI「协议兼容覆盖(JSON)」= 数据库 `spec.compat`，已现网验证 400 消失；provider 级 Helm 挂载为备忘、未采用）；② 新增簇 I（anydoc LTO 段剥离，构建修复提交 `54b933c56`），本文元信息计数已刷新为 31 个定制提交。
+> **2026-11-30 增补**：新增簇 J（飞书长连接补传 `ThreadID`，修复话题群上下文串线）。该簇在 `watsons-rebase` 分支实施，提交哈希见 `.dev/results.tsv` 的 keep 行。
 
 ---
 
@@ -40,7 +41,7 @@
 
 ---
 
-## 2. 按簇梳理（31 提交 → 7 簇 + 簇 H + 簇 I）
+## 2. 按簇梳理（31 提交 → 7 簇 + 簇 H + 簇 I + 簇 J）
 
 风险等级口径：**Trivial**（1 行级）/ **Low**（新增文件为主 + 1 处钩子）/ **Medium**（改动上游高频文件或重构既有逻辑）/ **High**（结构性重写且上游可能独立演进）。
 
@@ -166,6 +167,21 @@
 - **处理建议**：整提交保留。rebase 时核对上游是否已在 `scripts/build-anydoc-lib.sh` 或 Rust 侧（`lto` 配置 / 改走 dylib 而非 staticlib）原生规避；若上游已修复，本簇可丢弃。
 - **验证**：2026-11-13 在 Linux 构建机重新触发 `docker build`，编译成功，新镜像同时含簇 H 与簇 I。
 
+### 簇 J — 飞书长连接补传 ThreadID（话题群上下文隔离）
+- **提交**：`.dev/results.tsv` 中 `dev(round 1)` 的 keep 提交（在 `watsons-rebase` 分支）
+- **问题**：飞书长连接 `convertEvent` 构造 `IncomingMessage` 时未设置 `ThreadID`。渠道切到 `thread` 会话模式后，`resolveThreadSession` 因 `ThreadID` 为空回退到 `resolveUserSession`，同一群同一人的所有话题共用一个会话，出现上下文串线。webhook 回调通道原本已正确写入 `ThreadID`，不受影响。
+- **改动文件**（4 个）：
+  | 文件 | 改动 |
+  | --- | --- |
+  | `internal/im/feishu/longconn.go` | 在 `convertEvent` 的 `if incoming != nil` 分支单点补写 `ThreadID`：`thread_id`（`omt_`）优先，为空回退 `message_id`；一次覆盖 text / file / image / post 四种消息类型 |
+  | `internal/im/adapter.go` | 更新 `IncomingMessage.ThreadID` 的飞书字段说明，区分 webhook（`root_id`）与长连接（`thread_id`）口径 |
+  | `internal/im/feishu/longconn_test.go` | 新增 `TestConvertEventThreadID`，断言四种消息类型取值与回退分支 |
+  | `internal/im/session_resolution_test.go` | 新增 `TestResolveThreadSessionFeishuTopicIDs`，断言不同 `omt_` 话题隔离、`user` 模式不受影响 |
+- **开启方式**：无开关。需在飞书渠道把 `session_mode` 手动切为 `thread` 才生效；新建渠道仍默认 `user`。
+- **风险**：**Low-Medium**。改动集中在 `convertEvent` 单点，但 `longconn.go` 属上游 IM 高频文件，`convertTextEvent` / `convertPostEvent` 签名在 `watsons` 与 `watsons-rebase` 之间已有差异，跨版本重贴时需按当前签名调整。
+- **处理建议**：整簇保留。rebase 时核对上游是否已在长连接路径写入 `ThreadID`；若已原生处理，本簇可丢弃。注意本簇按用户确认使用 `omt_` 话题 ID，与 webhook 的 `root_id` 口径不同——同一话题跨接入通道切换后会话不连续，需在部署说明中告知运维。
+- **回退**：移除 `convertEvent` 中的单点赋值即可恢复原有 fallback 行为；已生成的 `thread` 模式会话映射不会自动清理。
+
 ---
 
 ## 3. 冲突热点排名（修改的既有文件，按上游自基线改动次数）
@@ -183,6 +199,7 @@
 | 1 | `internal/models/api/openaicompletions/client.go` | E | 比对埋点 |
 | 待核对 | `internal/models/api/compat_settings.go` | H | 上游若已加同名字段或重构 compat，需重贴 |
 | 待核对 | `internal/models/api/openaicompletions/request.go` | H | 比对 `buildBody` / `convertMessages` 是否被重构 |
+| 待核对 | `internal/im/feishu/longconn.go` | J | 比对上游是否已在长连接写入 `ThreadID`；留意 `convertTextEvent` / `convertPostEvent` 签名差异 |
 | 1 | `internal/im/tool_display.go` / `_test.go` | A | 比对上游是否重构流式 |
 | 1 | `internal/im/think.go` | A | 同上 |
 | 1 | `internal/im/feishu/adapter.go` | A/C | 同上 |
@@ -219,7 +236,9 @@
 - [ ] `go test ./internal/models/api/... ./internal/models/runtime/...` 通过（`runtime` 包的 `TestApplyOverlay_IconRejectsUncontainedPaths` 在 Windows 上是既有平台失败，与定制无关）
 - [ ] 簇 H：确认 `config/models.json` 已为 Qwen 模型配置 `single_leading_system: true`，其它模型保持默认关闭
 - [ ] 簇 I：确认 `scripts/build-anydoc-lib.sh` 的 `strip_lto_sections()` 已随仓库升级保留（或上游已原生规避 LTO，可丢弃本簇）
+- [ ] 簇 J：确认 `internal/im/feishu/longconn.go` 的 `convertEvent` 仍写入 `ThreadID`（若上游已原生写入可丢弃）；核对 webhook 的 `root_id` 口径未被改动
 - [ ] 现网复测：触发一次「空响应重试 / 长答案截断」路径，确认不再出现 400 `System message must be at the beginning.`
 - [ ] `helm template` 渲染验证（确认 podAnnotations 来自上游、未重复）
 - [ ] 现网验证：飞书卡片折叠 + 占位、@所有人丢弃、bot 互答拦截、MCP 群聊白名单、/metrics 端点
+- [ ] 现网验证（簇 J）：在话题群把渠道 `session_mode` 切为 `thread`，确认两个话题回复互不引用对方历史；日志不再出现 `Thread mode but ThreadID is empty`
 - [ ] 重打镜像 tag（沿用递增规则），`helm upgrade` 部署
