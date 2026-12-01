@@ -271,23 +271,41 @@ func TestPickIMStoredAnswerPrefersFirstNonEmpty(t *testing.T) {
 	}
 }
 
-func TestMergeIMAgentAnswerBuffersUsesLiveThenComplete(t *testing.T) {
+func TestMergeIMAgentAnswerBuffersPrefersCompleteFinal(t *testing.T) {
+	// The synthesised answer supersedes both buffers: the optimistic one may
+	// still hold a narration chain no tool call retracted, and the streamed tail
+	// is only part of the answer.
 	var builder, outer, live strings.Builder
-	live.WriteString("live answer")
+	live.WriteString("narration chain")
+	outer.WriteString("partial answer")
 
-	mergeIMAgentAnswerBuffers(&builder, &outer, &live, "complete final")
-	if builder.String() != "live answer" {
-		t.Fatalf("builder = %q, want live answer", builder.String())
-	}
-	if outer.String() != "live answer" {
-		t.Fatalf("outer = %q, want live answer", outer.String())
-	}
-
-	builder.Reset()
-	outer.Reset()
-	live.Reset()
 	mergeIMAgentAnswerBuffers(&builder, &outer, &live, "complete final")
 	if builder.String() != "complete final" {
 		t.Fatalf("builder = %q, want complete final", builder.String())
+	}
+	if outer.String() != "complete final" {
+		t.Fatalf("outer = %q, want complete final (replaced, not appended)", outer.String())
+	}
+
+	// Without a synthesised answer the streamed tail wins over the optimistic
+	// buffer, which is not an answer at all.
+	builder.Reset()
+	outer.Reset()
+	live.Reset()
+	outer.WriteString("partial answer")
+	live.WriteString("narration chain")
+	mergeIMAgentAnswerBuffers(&builder, &outer, &live, "")
+	if builder.String() != "partial answer" {
+		t.Fatalf("builder = %q, want partial answer", builder.String())
+	}
+
+	// Cancelled before complete: the optimistic buffer is all there is.
+	builder.Reset()
+	outer.Reset()
+	live.Reset()
+	live.WriteString("narration chain")
+	mergeIMAgentAnswerBuffers(&builder, &outer, &live, "")
+	if builder.String() != "narration chain" {
+		t.Fatalf("builder = %q, want narration chain", builder.String())
 	}
 }

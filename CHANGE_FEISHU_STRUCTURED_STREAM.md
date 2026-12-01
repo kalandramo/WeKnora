@@ -325,3 +325,75 @@ go test ./internal/im/ ./internal/im/feishu/    ✅ ok / ok
 - `TestEndStreamSummarySkipsAnswerPlaceholder` —— 会话列表摘要不继承占位。
 - `region_test.go` 断言创建期 answer 内容等于占位，且占位与 `ThinkingText` 一致。
 
+---
+
+## 十二、话题内「卡片 + 多条纯文本」且正文混入旁白（2026-12-01）
+
+### 现象
+
+话题群里提问后（用户 11:46 发问，11:48 收到补充消息）：
+
+1. 卡片创建正常（标题「Infra 智能助手」、折叠块「💭 执行详情」），但正文停在 `💭 正在思考...`；
+2. **约 2 分钟后又出现一条独立消息**，是纯文本：反引号原样显示（`` `10.82.138.191` ``）、Markdown 未渲染；
+3. 卡片正文里混入 agent 中间旁白与内部哈希：`先探索可用的 MCP 工具。`、`工具已就绪…先加载这些工具的完整定义。`、`四个工具定义已加载（tool_ref: mcp_8e8f…=资产台账、…）`。
+
+### 归属判定
+
+| 缺陷 | 引入方 |
+| --- | --- |
+| `SendReply` 固定 `msg_type=text` + `splitTextReply` 按 2KB 硬切 | 上游（`acse-bq23`，2026-09-14） |
+| `pickIMStoredAnswer` 把 `agentLiveAnswer` 排在 `agentCompleteFinalAnswer` 之前 | 上游（`wizardchen`，2026-06-24） |
+| `retractAgentLiveAnswer` 只挂 `EventAgentToolCall` | 上游（`wizardchen`，2026-06-23） |
+| `AgentFinalAnswerData.Replace` 未处理 | 上游 |
+| 收尾三区域串行更新、answer 失败即返回 | **本定制**（结构化卡片改造） |
+
+结论：**根因全部在上游，触发路径由定制打开**。上游收尾只更新一个元素，几乎不会撞卡片 QPS；结构化卡片收尾连发三次 CardKit，撞限流后落到上游那条「再发一条纯文本」的兜底，于是同一答案出现两份且格式退化。
+
+另一处是第十一节修复的**绕过**：`BuildIMStructuredRender` 已改成「正文只取 `parts.Answer`」，但调用前 `if parts.Answer == "" { parts.Answer = resolvedAnswer }` 会把 `agentLiveAnswer` 灌进 `parts.Answer`，那道保护被上游填值逻辑绕过了。
+
+### 改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `internal/im/service.go` | ① `pickIMStoredAnswer` 首选 `agentCompleteFinalAnswer`；② `mergeIMAgentAnswerBuffers` 优先级改为 complete → outer → live，并覆盖而非追加；③ `EventAgentToolResult` 也调用 `retractAgentLiveAnswer()`；④ `EventAgentFinalAnswer` 处理 `data.Replace`（清空对应缓冲）；⑤ 新增 `stripIMToolRefs` 并接入 `cleanIMContent`；⑥ 新增 `sendIMFallbackReply`，兜底优先走卡片 |
+| `internal/im/adapter.go` | 新增可选接口 `CardReplySender`（`SendCardReply`） |
+| `internal/im/feishu/adapter.go` | ① `updateStreamElementWithRetry` + `finalizeElementAttempts=3`、退避 300ms 递增；② `FinalizeStructuredStream` 答案元素走重试；③ `FinalizeStream`（全量输出模式）同样重试；④ 新增 `SendCardReply` / `splitCardReply` / `buildReplyCardJSON` |
+| `internal/im/session_test.go` | `TestMergeIMAgentAnswerBuffersUsesLiveThenComplete` → `...PrefersCompleteFinal`，断言新优先级 |
+| `internal/im/tool_ref_test.go`（新增） | `stripIMToolRefs` 五种形态 + `cleanIMContent` 接入断言 |
+| `internal/im/feishu/card_reply_test.go`（新增） | 切块边界、卡片 JSON 结构、兜底走 `interactive`、卡片被拒后回退纯文本、收尾重试成功 / 全失败上抛 |
+
+规模：4 个文件 **+297 / −34**，新增 2 个测试文件。
+
+### 行为变化
+
+| 场景 | 改前 | 改后 |
+| --- | --- | --- |
+| agent 跑完但撤回未生效 | 正文 = 旁白链 + 答案 | 正文 = 合成的最终答案；旁白仍在折叠区 |
+| 收尾撞限流 | 立即返回错误 → 再发一条纯文本（内容重复、格式丢失） | 重试 3 次；仍失败才兜底 |
+| 兜底通道 | `msg_type=text`，2KB 硬切成多条 | `msg_type=interactive` 单张卡片，按段落切 element |
+| 卡片本身被拒 | 纯文本 | 回退纯文本（与改前一致） |
+| 上下文压缩重放 | `Replace` 被忽略，内容重复 | 清空后重写 |
+| 正文含 `tool_ref: mcp_<hex>` | 原样发给用户 | 整段括号枚举被剥离 |
+
+### 验证
+
+```
+go build ./internal/im/...    ✅
+go vet   ./internal/im/...    ✅
+go test  ./internal/im/ ./internal/im/feishu/   ✅ ok / ok
+```
+
+新增断言：卡片兜底必须发 `interactive`、卡片创建失败必须回退单条 `text`、答案区首次被限流后第二次成功且 `FinalizeStructuredStream` 返回 nil、连续失败 3 次后返回错误、切块不跨段落且可无损重组、`tool_ref` 五种形态。
+
+### 线上观察要点
+
+1. 日志出现 `fallback card rejected` → 卡片 JSON 又被拒，需看打印的 card JSON；
+2. 日志出现 `finalize answer element failed after 3 attempts` → 收尾限流严重，需考虑降低流式推送频率；
+3. 话题内应只剩**一张卡片**，不再出现补充的纯文本消息；
+4. 卡片正文不应再出现 `tool_ref`、`先探索可用的 MCP 工具`、`工具已就绪`。
+
+### 未覆盖
+
+- `EndStream` 仍是单次调用，失败只记 warn：卡片会停在 `streaming_mode`，会话列表缩略图可能仍是占位。属既有行为，未在本次调整。
+- 重试只覆盖「明确返回错误码」；若飞书侧实际写入成功但响应超时，仍可能出现卡片与兜底各一份。概率低，未加幂等探测。
+

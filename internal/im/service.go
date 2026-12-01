@@ -78,6 +78,28 @@ func stripIMCitationTags(s string) string {
 	return imCitationTagRe.ReplaceAllString(s, "")
 }
 
+// Internal MCP tool handles leak into the answer text when the model narrates
+// what it loaded ("四个工具定义已加载（tool_ref: mcp_8e8f…=资产台账…）"). The
+// handle is an implementation detail an operator has no use for, and a 64-char
+// hex blob in the middle of a sentence reads as corrupted output.
+var (
+	// imToolRefGroupRe matches a whole parenthetical group carrying tool_ref,
+	// because the handles are always listed as a bracketed enumeration.
+	imToolRefGroupRe = regexp.MustCompile(`[（(][^（）()]*tool_ref[^（）()]*[）)]`)
+	// imToolRefTokenRe matches a bare "tool_ref: mcp_…=label、…" enumeration.
+	imToolRefTokenRe = regexp.MustCompile(`(?i)tool_ref\s*[:：]\s*(?:mcp_[0-9a-f]{8,}(?:=[^\s、，,；;。]*)?[、,，;；]?\s*)+`)
+	// imToolRefHashRe is the last resort: an unlabelled handle on its own.
+	imToolRefHashRe = regexp.MustCompile(`mcp_[0-9a-f]{16,}`)
+)
+
+// stripIMToolRefs removes internal MCP tool handles from s, widest pattern
+// first so a bracketed enumeration does not leave dangling punctuation behind.
+func stripIMToolRefs(s string) string {
+	s = imToolRefGroupRe.ReplaceAllString(s, "")
+	s = imToolRefTokenRe.ReplaceAllString(s, "")
+	return imToolRefHashRe.ReplaceAllString(s, "")
+}
+
 // imageXMLBlockRe matches <image ...>...</image> blocks produced by
 // EnrichContentWithImageInfo in the RAG context pipeline. These blocks contain
 // metadata for the LLM and must be stripped before sending to IM platforms.
@@ -168,6 +190,19 @@ func imOutboundContext(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }
 
+// sendIMFallbackReply delivers a final answer outside the streaming card path.
+//
+// It prefers a card so the answer keeps its Markdown rendering and arrives as a
+// single message. Plain text is the last resort: it is the only channel every
+// adapter is guaranteed to have, but on Feishu it shows Markdown verbatim and
+// splits a long answer into several messages.
+func sendIMFallbackReply(ctx context.Context, adapter Adapter, msg *IncomingMessage, content string) error {
+	if sender, ok := adapter.(CardReplySender); ok {
+		return sender.SendCardReply(ctx, msg, content)
+	}
+	return adapter.SendReply(ctx, msg, &ReplyMessage{Content: content, IsFinal: true})
+}
+
 // imQAFailureReply maps a QA error onto the user-visible IM fallback text.
 func imQAFailureReply(err error) string {
 	if err == nil {
@@ -182,10 +217,12 @@ func imQAFailureReply(err error) string {
 // cleanIMContent applies all IM-specific content transformations:
 //  1. Collapse <image> XML blocks back to plain markdown
 //  2. Strip <kb/> and <web/> citation tags
-//  3. Rewrite storage references to HTTP URLs using their owning storage instance
+//  3. Strip internal MCP tool_ref handles
+//  4. Rewrite storage references to HTTP URLs using their owning storage instance
 func cleanIMContent(ctx context.Context, content string, resolver *storageurl.FileServiceResolver) string {
 	content = stripImageXMLTags(content)
 	content = stripIMCitationTags(content)
+	content = stripIMToolRefs(content)
 	if resolver != nil {
 		resolver.WithContext(ctx)
 	}
@@ -822,22 +859,31 @@ func pickIMStoredAnswer(candidates ...string) string {
 
 // mergeIMAgentAnswerBuffers copies optimistic/live answers into persistence buffers
 // when EventAgentFinalAnswer did not populate answerBuilder (e.g. cancel before complete).
+//
+// completeFinal wins when present: it is the answer the agent actually
+// synthesised, while the optimistic buffers may still hold a narration chain
+// that no tool call ever retracted. Falling back to agentLiveAnswer first is
+// what made the persisted message — and the card body — read as a transcript
+// of the run instead of its answer.
 func mergeIMAgentAnswerBuffers(answerBuilder, answerOuter, agentLiveAnswer *strings.Builder, completeFinal string) {
 	if answerBuilder.Len() > 0 {
 		return
 	}
 	switch {
+	case strings.TrimSpace(completeFinal) != "":
+		answerBuilder.WriteString(completeFinal)
+		// answerOuter may already hold the tail of the streamed answer; the
+		// synthesised answer is the whole of it, so replace rather than append.
+		answerOuter.Reset()
+		answerOuter.WriteString(completeFinal)
+	case answerOuter.Len() > 0:
+		answerBuilder.WriteString(answerOuter.String())
 	case agentLiveAnswer.Len() > 0:
 		live := agentLiveAnswer.String()
 		answerBuilder.WriteString(live)
 		if answerOuter.Len() == 0 {
 			answerOuter.WriteString(live)
 		}
-	case answerOuter.Len() > 0:
-		answerBuilder.WriteString(answerOuter.String())
-	case strings.TrimSpace(completeFinal) != "":
-		answerBuilder.WriteString(completeFinal)
-		answerOuter.WriteString(completeFinal)
 	}
 }
 
@@ -2134,9 +2180,9 @@ func (s *Service) handleMessageFullOutput(
 	// user still receives the answer instead of being left on "thinking".
 	var fallbackErr error
 	if finalizeErr != nil {
-		fallbackErr = adapter.SendReply(outCtx, msg, &ReplyMessage{Content: finalContent, IsFinal: true})
+		fallbackErr = sendIMFallbackReply(outCtx, adapter, msg, finalContent)
 		if fallbackErr != nil {
-			logger.Errorf(ctx, "[IM] Plain reply fallback after full-output finalize failure failed: %v", fallbackErr)
+			logger.Errorf(ctx, "[IM] Fallback reply after full-output finalize failure failed: %v", fallbackErr)
 		}
 	}
 
@@ -2693,14 +2739,25 @@ func (s *Service) handleMessageStream(ctx context.Context, msg *IncomingMessage,
 		}
 
 		bufMu.Lock()
-		if useAgent && !agentDone {
-			if data.Content != "" {
-				agentLiveAnswer.WriteString(data.Content)
-				streamedAny = true
+		// Replace means the agent discarded whatever it had streamed so far —
+		// context compaction replays the answer from scratch. Ignoring the flag
+		// kept the discarded text in the buffer and duplicated it in the final
+		// answer.
+		if data.Replace {
+			if useAgent && !agentDone {
+				agentLiveAnswer.Reset()
+			} else {
+				answerOuter.Reset()
+				answerBuilder.Reset()
 			}
-		} else {
-			answerOuter.WriteString(data.Content)
-			answerBuilder.WriteString(data.Content)
+		}
+		if data.Content != "" {
+			if useAgent && !agentDone {
+				agentLiveAnswer.WriteString(data.Content)
+			} else {
+				answerOuter.WriteString(data.Content)
+				answerBuilder.WriteString(data.Content)
+			}
 			streamedAny = true
 		}
 		bufMu.Unlock()
@@ -2849,6 +2906,14 @@ func (s *Service) handleMessageStream(ctx context.Context, msg *IncomingMessage,
 			})
 			streamedAny = true
 		} else if useAgent {
+			// A tool result is the last safe moment to retract the preamble: once
+			// the call has returned, any text that preceded it cannot be part of
+			// the answer. Retracting here as well covers the case where the
+			// matching tool_call event was filtered as internal (or never emitted
+			// on this path) — then the retract at call time never ran, and the
+			// preamble stayed in the optimistic buffer to be served as the answer.
+			// Retracting twice is a no-op: the buffer is already empty.
+			retractAgentLiveAnswer()
 			upsertIMToolStep(&agentToolSteps, agentToolIdx, data.ToolCallID, func(step *IMToolStep) {
 				step.ToolName = data.ToolName
 				step.Pending = false
@@ -3034,11 +3099,19 @@ loop:
 
 	bufMu.Lock()
 	parts := getStreamParts()
+	// agentCompleteFinalAnswer is the answer the agent actually synthesised, so
+	// it outranks every buffer below it. agentLiveAnswer is the optimistic
+	// stream: everything the model emitted before its next tool call lands
+	// there, and it is only removed by retractAgentLiveAnswer. When a run's
+	// tool events are filtered as internal, or its preamble never precedes a
+	// visible call, no retract happens and that buffer accumulates the whole
+	// narration chain. Serving it as the answer is what pushed "先探索可用的
+	// MCP 工具。" and the tool_ref enumeration into the card body.
 	resolvedAnswer := pickIMStoredAnswer(
+		agentCompleteFinalAnswer,
 		answerBuilder.String(),
 		answerOuter.String(),
 		agentLiveAnswer.String(),
-		agentCompleteFinalAnswer,
 	)
 	if parts.Answer == "" {
 		parts.Answer = resolvedAnswer
@@ -3112,9 +3185,9 @@ loop:
 	// answer in the database while the user only sees intermediate progress.
 	var fallbackErr error
 	if finalizeErr != nil {
-		fallbackErr = adapter.SendReply(outCtx, msg, &ReplyMessage{Content: finalDisplay, IsFinal: true})
+		fallbackErr = sendIMFallbackReply(outCtx, adapter, msg, finalDisplay)
 		if fallbackErr != nil {
-			logger.Errorf(ctx, "[IM] Plain reply fallback after stream finalize failure failed: %v", fallbackErr)
+			logger.Errorf(ctx, "[IM] Fallback reply after stream finalize failure failed: %v", fallbackErr)
 		}
 	}
 
@@ -3149,11 +3222,9 @@ func (s *Service) fallbackNonStream(ctx context.Context, msg *IncomingMessage, s
 	}
 
 	outCtx := imOutboundContext(ctx)
-	return adapter.SendReply(outCtx, msg, &ReplyMessage{
-		Content: formatIMOutboundAnswerOrFallback(outCtx, answer,
-			s.newOutboundFileServiceResolver(tenant, customAgent, kbIDs)),
-		IsFinal: true,
-	})
+	return sendIMFallbackReply(outCtx, adapter, msg,
+		formatIMOutboundAnswerOrFallback(outCtx, answer,
+			s.newOutboundFileServiceResolver(tenant, customAgent, kbIDs)))
 }
 
 // runQA executes the WeKnora QA pipeline and returns the full answer text.

@@ -647,6 +647,109 @@ func splitTextReply(text string) []string {
 	return append(parts, text)
 }
 
+// Card fallback for one-shot replies.
+//
+// SendReply is plain text on every platform. On Feishu that means the answer
+// loses its Markdown rendering (bold, tables, code blocks all show as source)
+// and is split at a byte boundary into several messages. When a stream card
+// cannot be finalized, this is what the user is left with — so the fallback
+// path renders a card instead of degrading the answer it was meant to rescue.
+const (
+	// cardReplyChunkBytes bounds one markdown element. A single oversized
+	// element fails card creation outright, which would drop the answer back to
+	// plain text — the outcome this path exists to avoid.
+	cardReplyChunkBytes = 8000
+	// maxCardReplyElements bounds the element count so a runaway answer cannot
+	// exceed the card size limit either.
+	maxCardReplyElements = 8
+)
+
+// splitCardReply splits content into card-sized chunks, preferring paragraph
+// boundaries so a table or list is not cut in the middle.
+func splitCardReply(content string) []string {
+	var chunks []string
+	rest := content
+	for len(chunks) < maxCardReplyElements {
+		if len(rest) <= cardReplyChunkBytes {
+			break
+		}
+		cut := cardReplyChunkBytes
+		for cut > 0 && !utf8.RuneStart(rest[cut]) {
+			cut--
+		}
+		if idx := strings.LastIndex(rest[:cut], "\n\n"); idx >= cut/2 {
+			cut = idx + 2
+		} else if idx := strings.LastIndexByte(rest[:cut], '\n'); idx >= cut/2 {
+			cut = idx + 1
+		}
+		if cut <= 0 {
+			break
+		}
+		chunks = append(chunks, rest[:cut])
+		rest = rest[cut:]
+	}
+	switch {
+	case strings.TrimSpace(rest) == "":
+	case len(chunks) < maxCardReplyElements:
+		chunks = append(chunks, rest)
+	default:
+		// Out of elements and out of room: keep the answer readable rather than
+		// letting card creation fail, and say so instead of ending mid-sentence.
+		chunks[len(chunks)-1] = strings.TrimRight(chunks[len(chunks)-1], "\n") +
+			"\n\n…（内容过长，后续部分已省略）"
+	}
+	return chunks
+}
+
+// buildReplyCardJSON builds a non-streaming card carrying the reply. Each chunk
+// becomes its own markdown element: one element per chunk keeps card creation
+// well inside the per-element size limit.
+func buildReplyCardJSON(chunks []string) string {
+	elements := make([]map[string]interface{}, 0, len(chunks))
+	for _, chunk := range chunks {
+		elements = append(elements, map[string]interface{}{
+			"tag":       "markdown",
+			"content":   chunk,
+			"text_size": "normal",
+		})
+	}
+	card := map[string]interface{}{
+		"schema": "2.0",
+		"header": map[string]interface{}{
+			"template": "blue",
+			// Same title as the streaming card so a fallback reply is visually
+			// continuous with the card it replaces.
+			"title": map[string]string{"tag": "plain_text", "content": "Infra 智能助手"},
+		},
+		"body": map[string]interface{}{"elements": elements},
+	}
+	b, _ := json.Marshal(card)
+	return string(b)
+}
+
+// SendCardReply delivers content as one rich card message (im.CardReplySender).
+// It falls back to SendReply only when the card itself cannot be created, so the
+// answer still reaches the user.
+func (a *Adapter) SendCardReply(ctx context.Context, incoming *im.IncomingMessage, content string) error {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil
+	}
+	accessToken, err := a.getTenantAccessToken(ctx)
+	if err != nil {
+		return fmt.Errorf("get access token: %w", err)
+	}
+	cardJSON := buildReplyCardJSON(splitCardReply(content))
+	cardID, err := a.cardkitCreate(ctx, accessToken, cardJSON)
+	if err != nil {
+		logger.Warnf(ctx, "[%s] fallback card rejected, sending plain text: err=%v",
+			a.region.Label, err)
+		return a.SendReply(ctx, incoming, &im.ReplyMessage{Content: content, IsFinal: true})
+	}
+	return a.sendCardByCardID(ctx, accessToken, incoming, cardID)
+}
+
+// sendTextReply sends content as a plain text message.
 func (a *Adapter) sendTextReply(ctx context.Context, incoming *im.IncomingMessage, text string) error {
 	accessToken, err := a.getTenantAccessToken(ctx)
 	if err != nil {
@@ -1155,8 +1258,27 @@ func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.Incoming
 }
 
 // FinalizeStream replaces the card with answer-only content.
+//
+// Retried like the structured finalize: this is the last write of a full-output
+// reply, and a single rate-limited attempt used to abort it, after which the
+// caller sent a second, plain-text copy of the same answer.
 func (a *Adapter) FinalizeStream(ctx context.Context, incoming *im.IncomingMessage, streamID string, finalContent string) error {
-	return a.UpdateStreamContent(ctx, incoming, streamID, finalContent)
+	var err error
+	for attempt := 0; attempt < finalizeElementAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(time.Duration(attempt) * finalizeRetryBackoff):
+			}
+		}
+		if err = a.UpdateStreamContent(ctx, incoming, streamID, finalContent); err == nil {
+			return nil
+		}
+		logger.Warnf(ctx, "[%s] finalize stream attempt %d/%d failed: %v",
+			a.region.Label, attempt+1, finalizeElementAttempts, err)
+	}
+	return err
 }
 
 // SendStreamChunk is an alias for UpdateStreamContent.
@@ -1203,6 +1325,43 @@ func (a *Adapter) UpdateStructuredStream(ctx context.Context, incoming *im.Incom
 	return nil
 }
 
+// finalizeElementAttempts bounds the retry loop for the answer region at
+// finalize time. CardKit rate-limits updates per card, and a finalize frame
+// fires its element updates back to back, so the answer write is the most
+// likely of the three to be rejected. A single failed attempt used to abort
+// finalize, and the caller then sent a second, plain-text copy of the answer
+// while the card kept the answer it had already accepted — the duplicate
+// "card + text messages" the user sees.
+const finalizeElementAttempts = 3
+
+// updateStreamElementWithRetry repaints one element, retrying a rejected or
+// timed-out write. The update is an idempotent PUT of absolute content, so a
+// retry after a write that actually landed only costs one redundant request.
+func (a *Adapter) updateStreamElementWithRetry(
+	ctx context.Context, accessToken, cardID, elementID, content string, throttle *streamRegionThrottle,
+) error {
+	var err error
+	for attempt := 0; attempt < finalizeElementAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(time.Duration(attempt) * finalizeRetryBackoff):
+			}
+		}
+		if err = a.updateStreamElement(ctx, accessToken, cardID, elementID, content, throttle); err == nil {
+			return nil
+		}
+		logger.Warnf(ctx, "[%s] element %s update attempt %d/%d failed: %v",
+			a.region.Label, elementID, attempt+1, finalizeElementAttempts, err)
+	}
+	return err
+}
+
+// finalizeRetryBackoff is the base delay between finalize attempts; attempt N
+// waits N × this value, which keeps three tries inside one second.
+const finalizeRetryBackoff = 300 * time.Millisecond
+
 // FinalizeStructuredStream pushes the final frame: the answer region gets the
 // final answer, the summary region gets the authoritative totals, and the folded
 // timeline receives whatever the throttled stream last withheld — the tail of
@@ -1213,8 +1372,9 @@ func (a *Adapter) FinalizeStructuredStream(ctx context.Context, incoming *im.Inc
 	if err != nil {
 		return fmt.Errorf("get access token: %w", err)
 	}
-	if err := a.updateStreamElement(ctx, accessToken, streamID, streamAnswerElemID, render.Answer, nil); err != nil {
-		logger.Warnf(ctx, "[%s] finalize answer element failed: %v", a.region.Label, err)
+	if err := a.updateStreamElementWithRetry(ctx, accessToken, streamID, streamAnswerElemID, render.Answer, nil); err != nil {
+		logger.Warnf(ctx, "[%s] finalize answer element failed after %d attempts: %v",
+			a.region.Label, finalizeElementAttempts, err)
 		return err
 	}
 	if render.Summary != "" {

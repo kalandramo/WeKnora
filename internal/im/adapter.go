@@ -211,6 +211,20 @@ type StructuredStreamSender interface {
 	FinalizeStructuredStream(ctx context.Context, incoming *IncomingMessage, streamID string, render IMStreamRender) error
 }
 
+// CardReplySender is an optional capability for adapters that can deliver a
+// one-shot reply as a rich card instead of plain text.
+//
+// SendReply is the universal baseline and is plain text on every platform; on
+// Feishu that means Markdown is shown verbatim (no bold, no tables, no code
+// blocks) and long answers are split at a byte boundary into several messages.
+// Used as a stream-finalize fallback it therefore degrades the very answer the
+// card was supposed to show. Adapters that can render a card implement this so
+// the fallback keeps the answer's formatting and stays a single message.
+type CardReplySender interface {
+	// SendCardReply posts content as one rich card message.
+	SendCardReply(ctx context.Context, incoming *IncomingMessage, content string) error
+}
+
 // FileDownloader is an optional interface that adapters can implement to support
 // downloading file attachments from the IM platform. It allows file/image
 // messages to be supplied to QA as attachments; when a knowledge_base_id is
