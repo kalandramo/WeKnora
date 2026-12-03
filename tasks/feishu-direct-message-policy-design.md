@@ -58,9 +58,9 @@
 - **FR-007**：白名单为空且开关为开启时，所有私聊消息被丢弃。
 - **FR-008**：策略判定只作用于 `ChatType == direct` 的消息，群聊直接跳过。
 - **FR-009**：被丢弃的私聊消息记录一条包含租户标识与 open_id 的日志，不向发送者回复。
-- **FR-010**：管理员可通过 `GET /im-direct-message-policies` 查询策略列表，支持按租户过滤。
-- **FR-011**：管理员可通过 `PUT /im-direct-message-policies` 新增或更新某租户的策略。
-- **FR-012**：管理员可通过 `DELETE /im-direct-message-policies` 删除某租户的策略，使其回到默认拒绝状态。
+- **FR-010**：管理员可通过 `GET /im-direct-message-policies` 查询当前租户的策略（最多一条）。
+- **FR-011**：管理员可通过 `PUT /im-direct-message-policies` 新增或更新当前租户的策略。
+- **FR-012**：管理员可通过 `DELETE /im-direct-message-policies` 删除当前租户的策略，使其回到默认拒绝状态。
 - **FR-013**：上述三个接口仅管理员可访问，非管理员请求被拒绝。
 - **FR-014**：webhook 回调与长连接两条飞书入口使用同一套判定逻辑。
 
@@ -102,7 +102,7 @@
 3. **判定顺序**：私聊策略在渠道加载完成、限流之前执行。代价是消息已进入去重集合，但去重只记录标识、不产生回复，不影响群聊或其他用户。
 4. **拒绝方式**：沿用现有 bot-sender 与 @所有人拦截的做法，记日志后静默丢弃，不回复提示文本。
 5. **配置缓存**：不缓存，每条私聊消息查一次库。若后续白名单规模显著增长，再单独评估缓存方案。
-6. **API 返回粒度**：列表接口返回全部租户的策略；单租户查询通过 `tenant_id` 过滤实现，不另设路径。
+6. **API 租户来源**：三个接口一律从认证上下文的 `TenantIDContextKey` 取租户，不接受请求侧 `tenant_id`。管理员只能操作自己所在的租户；每个租户最多一条策略，因此列表最多返回一条。
 
 ## 二、设计取舍
 
@@ -199,13 +199,13 @@ type IMDirectMessagePolicy struct {
     ID              string   `json:"id" gorm:"primaryKey"`
     TenantID        uint64   `json:"tenant_id" gorm:"column:tenant_id;uniqueIndex"`
     Enabled         bool     `json:"enabled" gorm:"column:enabled"`
-    AllowedOpenIDs  []string `json:"allowed_open_ids" gorm:"column:allowed_open_ids;serializer:json"`
+    AllowedOpenIDs string    `json:"allowed_open_ids" gorm:"type:text;not null;default:'[]'"`
     CreatedAt       time.Time `json:"created_at"`
     UpdatedAt       time.Time `json:"updated_at"`
 }
 ```
 
-白名单以 JSON 数组文本落库；repository 负责序列化与反序列化，异常处理见「错误处理」节。`serializer:json` 由现有 GORM 配置支持；若该 serializer 未注册，则改为 repository 内显式编解码，实体字段类型改为 `string`，二选一以编译结果为准。
+白名单以 JSON 数组文本落库，实体字段为 `string`，由 `types.ParseAllowedOpenIDs` 与 `types.MarshalAllowedOpenIDs` 显式编解码。这与既有 `MCPChatScope.Spec` 的存储方式一致，不依赖 GORM serializer 是否已注册；解码失败按空数组处理并记日志，判定侧据此拒绝全部私聊。
 
 ### 4. API 设计
 
@@ -213,11 +213,11 @@ type IMDirectMessagePolicy struct {
 
 | 方法 | 路径 | 鉴权 | 请求 | 响应 | 错误码 |
 |---|---|---|---|---|---|
-| GET | `/im-direct-message-policies` | Admin | 查询参数 `tenant_id`（可选，`uint64`） | 200：`{"items":[...]}` | 400 参数非法；500 查询失败 |
-| PUT | `/im-direct-message-policies` | Admin | JSON `{"tenant_id":1,"enabled":true,"allowed_open_ids":["ou_x"]}` | 200：`{"item":{...}}` | 400 字段缺失或 tenant_id 为 0；500 写入失败 |
-| DELETE | `/im-direct-message-policies` | Admin | 查询参数 `tenant_id`（必填） | 200：`{"deleted":true}` | 400 参数缺失；500 删除失败 |
+| GET | `/im-direct-message-policies` | Admin | 无请求体；租户取自认证上下文 | 200：`{"success":true,"data":[...]}` | 400 上下文无租户；500 查询失败 |
+| PUT | `/im-direct-message-policies` | Admin | JSON `{"enabled":true,"allowed_open_ids":["ou_x"]}`；租户取自认证上下文 | 200：`{"success":true,"data":{...}}` | 400 请求体非法或上下文无租户；500 写入失败 |
+| DELETE | `/im-direct-message-policies` | Admin | 无请求体；租户取自认证上下文 | 200：`{"success":true}` | 400 上下文无租户；500 删除失败 |
 
-`tenant_id` 在 PUT 中作为唯一键：记录存在则更新开关与白名单，不存在则插入新行。DELETE 后该租户回到「无记录 → 默认拒绝」状态。
+三个端点都不接受请求侧的 `tenant_id`：管理员只能操作自己所在的租户，避免通过猜参数越权。`tenant_id` 在库表中作为唯一键，PUT 时记录存在则更新开关与白名单，不存在则插入新行。DELETE 后该租户回到「无记录 → 默认拒绝」状态。
 
 ### 5. 业务逻辑
 
@@ -235,7 +235,7 @@ type DirectMessagePolicyStore interface {
 2. `store == nil` → 返回 `false`（失败即关闭）。
 3. 查询该租户策略；查询出错或无记录 → 返回 `false`。
 4. `policy.Enabled == false` → 返回 `false`。
-5. `policy.AllowedOpenIDs` 中精确匹配 `msg.UserID` → 命中返回 `true`，否则返回 `false`。
+5. 用 `types.ParseAllowedOpenIDs(policy.AllowedOpenIDs)` 解码白名单，解码失败按空数组处理；其中精确匹配 `msg.UserID` → 命中返回 `true`，否则返回 `false`。
 
 接入点：`HandleMessage` 中 `adapter, channel, ok := s.GetChannelAdapter(channelID)` 成功之后、`isCommand` 限流判断之前，以 `channel.TenantID` 调用判定函数。返回 `false` 时记录日志并 `return nil`。
 
@@ -289,6 +289,8 @@ type DirectMessagePolicyStore interface {
 ### 11. 开放问题与风险
 
 1. **升级影响**：默认拒绝会导致未配置租户的私聊立即中断。缓解措施为发布说明中列明升级前置动作；不做自动迁移，因为无法推断哪些 open_id 应当被允许。
-2. **GORM serializer 可用性**：需在本切片实现时确认 `serializer:json` 已在项目注册；若未注册，按第 3 节的备选方案改为显式编解码。
+2. **白名单存储格式**：采用 text 列 + `types.ParseAllowedOpenIDs` / `MarshalAllowedOpenIDs` 显式编解码，沿用 `MCPChatScope.Spec` 的既有做法；不依赖 GORM serializer 注册状态。
 3. **判定位置代价**：被拒私聊已进入去重集合。去重只记录标识、不产生回复，风险可接受；若后续要求「未授权消息完全不触碰共享状态」，需单独调整渠道加载顺序，属独立改动。
 4. **多副本一致性**：数据库为单一事实源，天然一致；不引入本地缓存，避免配置漂移。
+
+> 实现后同步（2026-12-03）：feishu-direct-message-policy（feature），2 条偏差已更新（API 租户来源改为认证上下文；白名单字段改为 text + 显式 JSON 编解码）。
