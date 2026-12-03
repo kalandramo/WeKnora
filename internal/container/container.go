@@ -189,6 +189,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewMCPServiceRepository))
 	must(container.Provide(repository.NewMCPToolApprovalRepository))
 	must(container.Provide(repository.NewMCPChatScopeRepository))
+	must(container.Provide(repository.NewIMDirectMessagePolicyRepository))
 	must(container.Provide(repository.NewAgentPromptRepository))
 	must(container.Provide(repository.NewAgentGrantRepository))
 	must(container.Provide(repository.NewCredentialVaultRepository))
@@ -384,6 +385,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// The chat-scope decorator wraps the MCP policy checker, so every exposure
 	// and execution decision (visibleTools, checkEnabled, Execute, list_servers)
 	// inherits it without a change inside the catalog or the gate.
+	// Direct-message policy is consumed through an IM-local port so the message
+	// layer does not depend on the repository package.
+	must(container.Provide(func(p *repository.IMDirectMessagePolicyRepository) imPkg.DirectMessagePolicyStore {
+		return p
+	}))
 	must(container.Provide(func(
 		cfg *config.Config, s interfaces.MCPToolApprovalService, broker *hitl.Broker,
 		grants interfaces.AgentGrantRepository, scopes *repository.MCPChatScopeRepository,
@@ -741,6 +747,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		}
 	}))
 	must(container.Provide(handler.NewMCPChatScopeHandler))
+	must(container.Provide(handler.NewIMDirectMessagePolicyHandler))
 	must(container.Invoke(func(
 		sessions *session.Handler, mcp *handler.MCPServiceHandler,
 		broker *hitl.Broker, runs *service.SuspendedRunService, rewind *service.SessionRewindService,
