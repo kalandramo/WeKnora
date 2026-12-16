@@ -1372,6 +1372,7 @@ func (a *Adapter) FinalizeStructuredStream(ctx context.Context, incoming *im.Inc
 	if err != nil {
 		return fmt.Errorf("get access token: %w", err)
 	}
+	logger.Infof(ctx, "[%s] Finalizing structured stream: card_id=%s answer_len=%d summary_len=%d thinking_len=%d tools_len=%d", a.region.Label, streamID, utf8.RuneCountInString(render.Answer), utf8.RuneCountInString(render.Summary), utf8.RuneCountInString(render.Thinking), utf8.RuneCountInString(render.Tools))
 	if err := a.updateStreamElementWithRetry(ctx, accessToken, streamID, streamAnswerElemID, render.Answer, nil); err != nil {
 		logger.Warnf(ctx, "[%s] finalize answer element failed after %d attempts: %v",
 			a.region.Label, finalizeElementAttempts, err)
@@ -1412,10 +1413,12 @@ func (a *Adapter) updateStreamElement(ctx context.Context, accessToken, cardID, 
 	prev, pushed := state.regionContent[elementID]
 	if pushed && prev == content {
 		state.mu.Unlock()
+		logger.Debugf(ctx, "[%s] CardKit element update skipped: card_id=%s element_id=%s reason=unchanged content_len=%d", a.region.Label, cardID, elementID, utf8.RuneCountInString(content))
 		return nil
 	}
 	if pushed && throttle != nil && !throttle.allows(now, state.regionPushedAt[elementID], prev, content) {
 		state.mu.Unlock()
+		logger.Debugf(ctx, "[%s] CardKit element update skipped: card_id=%s element_id=%s reason=throttled content_len=%d", a.region.Label, cardID, elementID, utf8.RuneCountInString(content))
 		return nil
 	}
 	seq := state.nextSeq()
@@ -1435,6 +1438,7 @@ func (a *Adapter) updateStreamElement(ctx context.Context, accessToken, cardID, 
 	state.regionContent[elementID] = content
 	state.regionPushedAt[elementID] = now
 	state.mu.Unlock()
+	logger.Infof(ctx, "[%s] CardKit element accepted locally: card_id=%s element_id=%s seq=%d content_len=%d", a.region.Label, cardID, elementID, seq, utf8.RuneCountInString(content))
 	return nil
 }
 
@@ -1582,6 +1586,8 @@ func (a *Adapter) sendCardByCardID(ctx context.Context, accessToken string, inco
 // cardkitUpdateElement updates a card element's content for streaming.
 // PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content
 func (a *Adapter) cardkitUpdateElement(ctx context.Context, accessToken, cardID, elementID, content string, sequence int) error {
+	started := time.Now()
+	contentLen := utf8.RuneCountInString(content)
 	payload, _ := json.Marshal(map[string]interface{}{
 		"content":  content,
 		"sequence": sequence,
@@ -1597,20 +1603,29 @@ func (a *Adapter) cardkitUpdateElement(ctx context.Context, accessToken, cardID,
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		logger.Warnf(ctx, "[%s] CardKit element request failed: card_id=%s element_id=%s seq=%d content_len=%d elapsed_ms=%d err=%v", a.region.Label, cardID, elementID, sequence, contentLen, time.Since(started).Milliseconds(), err)
 		return err
 	}
 	defer resp.Body.Close()
 
+	respBody, err := im.ReadIMResponse(resp.Body)
+	if err != nil {
+		logger.Warnf(ctx, "[%s] CardKit element response read failed: card_id=%s element_id=%s seq=%d http_status=%d elapsed_ms=%d err=%v", a.region.Label, cardID, elementID, sequence, resp.StatusCode, time.Since(started).Milliseconds(), err)
+		return fmt.Errorf("read response: %w", err)
+	}
 	var result struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 	}
-	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		logger.Warnf(ctx, "[%s] CardKit element response decode failed: card_id=%s element_id=%s seq=%d http_status=%d elapsed_ms=%d err=%v", a.region.Label, cardID, elementID, sequence, resp.StatusCode, time.Since(started).Milliseconds(), err)
 		return fmt.Errorf("decode: %w", err)
 	}
 	if result.Code != 0 {
+		logger.Warnf(ctx, "[%s] CardKit element rejected: card_id=%s element_id=%s seq=%d content_len=%d http_status=%d api_code=%d api_msg=%q elapsed_ms=%d", a.region.Label, cardID, elementID, sequence, contentLen, resp.StatusCode, result.Code, result.Msg, time.Since(started).Milliseconds())
 		return fmt.Errorf("update element error: code=%d msg=%s", result.Code, result.Msg)
 	}
+	logger.Infof(ctx, "[%s] CardKit element response: card_id=%s element_id=%s seq=%d content_len=%d http_status=%d api_code=%d api_msg=%q elapsed_ms=%d", a.region.Label, cardID, elementID, sequence, contentLen, resp.StatusCode, result.Code, result.Msg, time.Since(started).Milliseconds())
 	return nil
 }
 
@@ -1813,6 +1828,7 @@ func (a *Adapter) uploadImageFromURL(ctx context.Context, accessToken, rawURL st
 func (a *Adapter) cardkitSetStreaming(
 	ctx context.Context, accessToken, cardID string, streaming bool, finalSummary *string, sequence int,
 ) error {
+	started := time.Now()
 	config := map[string]interface{}{
 		"streaming_mode": streaming,
 	}
@@ -1835,20 +1851,29 @@ func (a *Adapter) cardkitSetStreaming(
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		logger.Warnf(ctx, "[%s] CardKit streaming settings request failed: card_id=%s seq=%d streaming=%t elapsed_ms=%d err=%v", a.region.Label, cardID, sequence, streaming, time.Since(started).Milliseconds(), err)
 		return err
 	}
 	defer resp.Body.Close()
 
+	respBody, err := im.ReadIMResponse(resp.Body)
+	if err != nil {
+		logger.Warnf(ctx, "[%s] CardKit streaming settings response read failed: card_id=%s seq=%d http_status=%d elapsed_ms=%d err=%v", a.region.Label, cardID, sequence, resp.StatusCode, time.Since(started).Milliseconds(), err)
+		return fmt.Errorf("read response: %w", err)
+	}
 	var result struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 	}
-	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		logger.Warnf(ctx, "[%s] CardKit streaming settings response decode failed: card_id=%s seq=%d http_status=%d elapsed_ms=%d err=%v", a.region.Label, cardID, sequence, resp.StatusCode, time.Since(started).Milliseconds(), err)
 		return fmt.Errorf("decode: %w", err)
 	}
 	if result.Code != 0 {
+		logger.Warnf(ctx, "[%s] CardKit streaming settings rejected: card_id=%s seq=%d streaming=%t http_status=%d api_code=%d api_msg=%q elapsed_ms=%d", a.region.Label, cardID, sequence, streaming, resp.StatusCode, result.Code, result.Msg, time.Since(started).Milliseconds())
 		return fmt.Errorf("set streaming error: code=%d msg=%s", result.Code, result.Msg)
 	}
+	logger.Infof(ctx, "[%s] CardKit streaming settings response: card_id=%s seq=%d streaming=%t http_status=%d api_code=%d api_msg=%q elapsed_ms=%d", a.region.Label, cardID, sequence, streaming, resp.StatusCode, result.Code, result.Msg, time.Since(started).Milliseconds())
 	return nil
 }
 

@@ -3187,13 +3187,13 @@ loop:
 		finalizeErr = streamer.FinalizeStream(outCtx, msg, streamID, finalDisplay)
 	}
 	if finalizeErr != nil {
-		logger.Warnf(ctx, "[IM] FinalizeStream failed: %v", finalizeErr)
+		logger.Warnf(ctx, "[IM] FinalizeStream failed: platform=%s stream_id=%s answer_len=%d err=%v", msg.Platform, streamID, len(finalDisplay), finalizeErr)
 	}
 
 	// End the stream
 	endErr := streamer.EndStream(outCtx, msg, streamID)
 	if endErr != nil {
-		logger.Warnf(ctx, "[IM] EndStream failed: %v", endErr)
+		logger.Warnf(ctx, "[IM] EndStream failed: platform=%s stream_id=%s err=%v", msg.Platform, streamID, endErr)
 	}
 
 	// Match full-output delivery: a failed card replacement must not strand the
@@ -3219,7 +3219,7 @@ loop:
 	if finalizeErr != nil && fallbackErr != nil {
 		return errors.Join(finalizeErr, endErr, fallbackErr)
 	}
-	logger.Infof(ctx, "[IM] Stream reply sent: platform=%s user=%s answer_len=%d", msg.Platform, msg.UserID, len(answer))
+	logger.Infof(ctx, "[IM] Stream reply sent: platform=%s user=%s stream_id=%s answer_len=%d finalize_ok=%t end_stream_ok=%t fallback_sent=%t", msg.Platform, msg.UserID, streamID, len(answer), finalizeErr == nil, endErr == nil, fallbackErr == nil && finalizeErr != nil)
 	return endErr
 }
 
