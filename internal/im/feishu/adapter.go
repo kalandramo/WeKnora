@@ -74,6 +74,11 @@ type Adapter struct {
 	// this bot from other bots in the same group.
 	botOpenIDMu sync.Mutex
 	botOpenID   string
+
+	// userNameCache maps sender open_id -> display name (with TTL) so group-mode
+	// speaker attribution does not call the contact API on every message.
+	userNameMu    sync.RWMutex
+	userNameCache map[string]cachedUserName
 }
 
 // NewAdapter creates a new adapter for the given region (RegionFeishu or RegionLark).
@@ -388,7 +393,23 @@ type feishuSenderID struct {
 }
 
 // ParseCallback parses a Feishu event callback into a unified IncomingMessage.
-func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
+func (a *Adapter) ParseCallback(c *gin.Context) (incoming *im.IncomingMessage, err error) {
+	// Resolve quoted-message context (parent_id) and sender display name once
+	// the message is built, regardless of which message-type branch produced
+	// it. Both lookups are non-fatal and degrade to empty on failure.
+	var parentID, botOpenID, openID, senderType string
+	defer func() {
+		if incoming == nil {
+			return
+		}
+		if parentID != "" {
+			incoming.Quote = a.FetchQuotedMessage(c.Request.Context(), parentID, botOpenID)
+		}
+		if openID != "" {
+			incoming.UserName = a.FetchUserName(c.Request.Context(), openID, senderType)
+		}
+	}()
+
 	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -431,11 +452,11 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 		return nil, nil
 	}
 	msg := eventBody.Event.Message
+	parentID = strings.TrimSpace(msg.ParentID)
 
 	// Keep webhook delivery in sync with the WebSocket path. In group chats
 	// Feishu may deliver every message when the app has the "receive all group
 	// messages" permission; only continue when this app's own bot is mentioned.
-	botOpenID := ""
 	if msg.ChatType == "group" {
 		botOpenID, err = a.BotOpenID(c.Request.Context())
 		if err != nil {
@@ -465,8 +486,6 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 	}
 
 	// Get sender info
-	openID := ""
-	senderType := ""
 	if eventBody.Event.Sender != nil {
 		if eventBody.Event.Sender.SenderID != nil {
 			openID = eventBody.Event.Sender.SenderID.OpenID

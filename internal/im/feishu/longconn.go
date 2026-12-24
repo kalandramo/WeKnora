@@ -29,6 +29,8 @@ type LongConnClient struct {
 	appID             string
 	wsClient          *larkws.Client
 	botOpenIDProvider botOpenIDProvider
+	quoteFetcher      quotedMessageFetcher
+	userNameFetcher   userNameFetcher
 }
 
 // NewLongConnClient creates a long connection client on the given region's cloud.
@@ -45,9 +47,29 @@ func NewLongConnClient(
 	// those are only used for webhook signature verification and decryption.
 	eventHandler := dispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(func(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
-			msg := convertEvent(region, client.botOpenID(ctx), event)
+			botOpenID := client.botOpenID(ctx)
+			msg := convertEvent(region, botOpenID, event)
 			if msg == nil {
 				return nil
+			}
+			// Resolve quoted-message context (parent_id) and sender display name
+			// outside the pure convertEvent helper so existing unit tests stay
+			// network-free. Both lookups are non-fatal and degrade to empty.
+			if event != nil && event.Event != nil {
+				if event.Event.Message != nil && client.quoteFetcher != nil {
+					if parentID := strings.TrimSpace(ptrStr(event.Event.Message.ParentId)); parentID != "" {
+						msg.Quote = client.quoteFetcher.FetchQuotedMessage(ctx, parentID, botOpenID)
+					}
+				}
+				if event.Event.Sender != nil && client.userNameFetcher != nil &&
+					event.Event.Sender.SenderId != nil {
+					senderOpenID := ptrStr(event.Event.Sender.SenderId.OpenId)
+					senderType := ""
+					if event.Event.Sender.SenderType != nil {
+						senderType = *event.Event.Sender.SenderType
+					}
+					msg.UserName = client.userNameFetcher.FetchUserName(ctx, senderOpenID, senderType)
+				}
 			}
 			return handler(ctx, msg)
 		})
@@ -74,6 +96,8 @@ func NewLongConnClient(
 		appID:             appID,
 		wsClient:          wsClient,
 		botOpenIDProvider: botOpenIDProvider,
+		quoteFetcher:      asQuoteFetcher(botOpenIDProvider),
+		userNameFetcher:   asUserNameFetcher(botOpenIDProvider),
 	}
 	return client
 }
@@ -82,6 +106,22 @@ func NewLongConnClient(
 func (c *LongConnClient) Start(ctx context.Context) error {
 	logger.Infof(ctx, "[IM] %s WebSocket connecting (app_id=%s)...", c.region.Label, c.appID)
 	return c.wsClient.Start(ctx)
+}
+
+// asQuoteFetcher extracts the optional quote-resolution capability from the
+// provider (in production this is the *Adapter). Returns nil for test doubles
+// that only implement botOpenIDProvider, keeping them network-free.
+func asQuoteFetcher(p botOpenIDProvider) quotedMessageFetcher {
+	qf, _ := p.(quotedMessageFetcher)
+	return qf
+}
+
+// asUserNameFetcher extracts the optional sender-name resolution capability
+// from the provider (in production this is the *Adapter). Returns nil for test
+// doubles that only implement botOpenIDProvider, keeping them network-free.
+func asUserNameFetcher(p botOpenIDProvider) userNameFetcher {
+	uf, _ := p.(userNameFetcher)
+	return uf
 }
 
 // botOpenID resolves this app's own bot open_id through the shared provider.
