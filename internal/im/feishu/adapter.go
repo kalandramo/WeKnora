@@ -1114,21 +1114,36 @@ func cardSummaryPreview(content string) string {
 	return string(preview)
 }
 
-// buildStreamingCardJSON builds a Card JSON 2.0 with streaming_mode enabled.
-// The card is laid out as: a collapsible block (folded by default) holding the
-// reasoning and the per-call tool log, a one-line summary outside that block,
-// and the answer. The summary sits outside because a folded collapsible_panel
-// renders none of its children, so anything the reader must see while folded
-// cannot live inside it.
-// The placeholder text follows the region so Lark users see English rather than
-// the Chinese wording Feishu users expect.
-func buildStreamingCardJSON(region Region) string {
+// buildCardJSON builds a Card JSON 2.0 with the structured layout shared by the
+// initial streaming card and the authoritative final card: a collapsible block
+// (folded by default) holding the reasoning and the per-call tool log, a one-line
+// summary outside that block, and the answer. The summary sits outside because a
+// folded collapsible_panel renders none of its children, so anything the reader
+// must see while folded cannot live inside it.
+//
+// When streaming is true, the create-time placeholders are used and the caller's
+// content arguments are ignored. When false, the supplied final contents are
+// embedded verbatim so the card is a complete static snapshot.
+func buildCardJSON(region Region, streaming bool, thinking, summary, answer, listSummary string) string {
+	if streaming {
+		thinking = "💭 " + region.ThinkingText
+		summary = ""
+		answer = streamAnswerPlaceholder(region)
+		listSummary = region.ThinkingText
+	}
+	// Omit an empty summary just as cardkitSetStreaming does: writing
+	// summary.content="" would blank the chat-list preview for answers whose
+	// preview is empty (e.g. image-only replies), undoing the create-time
+	// thinking preview.
+	config := map[string]interface{}{
+		"streaming_mode": streaming,
+	}
+	if strings.TrimSpace(listSummary) != "" {
+		config["summary"] = map[string]string{"content": listSummary}
+	}
 	card := map[string]interface{}{
 		"schema": "2.0",
-		"config": map[string]interface{}{
-			"streaming_mode": true,
-			"summary":        map[string]string{"content": region.ThinkingText},
-		},
+		"config": config,
 		"header": map[string]interface{}{
 			"template": "blue",
 			"title":    map[string]string{"tag": "plain_text", "content": "Infra 智能助手"},
@@ -1155,7 +1170,7 @@ func buildStreamingCardJSON(region Region) string {
 							// into a reasoning element and a tool element would separate
 							// exactly the causal order the timeline is meant to show.
 							"tag":        "markdown",
-							"content":    "💭 " + region.ThinkingText,
+							"content":    thinking,
 							"text_size":  "normal",
 							"element_id": streamThinkingElemID,
 						},
@@ -1166,7 +1181,7 @@ func buildStreamingCardJSON(region Region) string {
 					// 轮 · 调用 M 次工具 · 耗时 X") pinned under the folded panel,
 					// and at body size it read as the first paragraph of the answer.
 					"tag":        "markdown",
-					"content":    "",
+					"content":    summary,
 					"text_size":  "notation",
 					"element_id": streamSummaryElemID,
 				},
@@ -1176,7 +1191,7 @@ func buildStreamingCardJSON(region Region) string {
 					// empty body reads as a card that failed to load. The first real
 					// answer chunk overwrites it.
 					"tag":        "markdown",
-					"content":    streamAnswerPlaceholder(region),
+					"content":    answer,
 					"text_size":  "normal",
 					"element_id": streamAnswerElemID,
 				},
@@ -1185,6 +1200,13 @@ func buildStreamingCardJSON(region Region) string {
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
+}
+
+// buildStreamingCardJSON builds the initial streaming card with placeholders.
+// The placeholder text follows the region so Lark users see English rather than
+// the Chinese wording Feishu users expect.
+func buildStreamingCardJSON(region Region) string {
+	return buildCardJSON(region, true, "", "", "", "")
 }
 
 // StartStream creates a CardKit card entity, sends it as a message, and returns the card_id.
@@ -1487,7 +1509,15 @@ func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, s
 		return fmt.Errorf("get access token: %w", err)
 	}
 
+	// Snapshot every value derived from state under a single lock: the sequence
+	// counter, the summary source, and the structured regions used by the final
+	// card replacement. resolveMarkdownImages and the HTTP calls below run
+	// outside the lock so a concurrent EndStream or region update cannot race on
+	// state.regionContent or state.nextSeq().
 	var finalSummary *string
+	var finalAnswer, thinking, summary string
+	var replaceSeq int
+	var shouldReplace bool
 	state.mu.Lock()
 	seq := state.nextSeq()
 	// The structured path writes the answer into its own card element and never
@@ -1496,12 +1526,20 @@ func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, s
 	// A region still holding the create-time placeholder carries no answer: using
 	// it would pin "正在思考..." to the chat list under a finished card.
 	source := state.content.String()
-	if answer := state.regionContent[streamAnswerElemID]; answer != "" && answer != streamAnswerPlaceholder(a.region) {
+	answer := state.regionContent[streamAnswerElemID]
+	shouldReplace = answer != "" && answer != streamAnswerPlaceholder(a.region)
+	if shouldReplace {
 		source = answer
 	}
 	preview := cardSummaryPreview(source)
 	if preview != "" {
 		finalSummary = &preview
+	}
+	if shouldReplace {
+		replaceSeq = state.nextSeq()
+		thinking = state.regionContent[streamThinkingElemID]
+		summary = state.regionContent[streamSummaryElemID]
+		finalAnswer = answer
 	}
 	state.mu.Unlock()
 
@@ -1512,6 +1550,38 @@ func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, s
 	if err := a.cardkitSetStreaming(ctx, accessToken, streamID, false, finalSummary, seq); err != nil {
 		return fmt.Errorf("disable streaming_mode: %w", err)
 	}
+
+	// Streaming element writes are applied asynchronously on the client, so the
+	// final answer frame can still be in flight when streaming_mode is turned
+	// off. In that race the card freezes on the "正在思考..." placeholder even
+	// though every CardKit call returned code=0 (and the chat-list summary from
+	// the settings call already carries the real answer).
+	//
+	// Replace the whole card entity with a static snapshot for the structured
+	// path. A full update is not a streaming element write: it carries the final
+	// answer inline in the card JSON, so the client renders it deterministically
+	// regardless of streaming frame timing. replaceSeq was allocated under the
+	// same lock right after seq, so the replacement is ordered after
+	// streaming_mode=false.
+	if shouldReplace {
+		thinking = a.resolveMarkdownImages(ctx, accessToken, thinking)
+		summary = a.resolveMarkdownImages(ctx, accessToken, summary)
+		finalAnswer = a.resolveMarkdownImages(ctx, accessToken, finalAnswer)
+		listSummary := ""
+		if finalSummary != nil {
+			listSummary = *finalSummary
+		}
+		finalCardJSON := buildCardJSON(a.region, false, thinking, summary, finalAnswer, listSummary)
+		if err := a.cardkitUpdateCard(ctx, accessToken, streamID, finalCardJSON, replaceSeq); err != nil {
+			// Non-fatal: the streaming element writes may still have landed on
+			// the client; log loudly so the race remains observable.
+			logger.Warnf(ctx, "[%s] final card replacement failed: card_id=%s err=%v", a.region.Label, streamID, err)
+		} else {
+			logger.Infof(ctx, "[%s] Final card replaced: card_id=%s seq=%d answer_len=%d",
+				a.region.Label, streamID, replaceSeq, utf8.RuneCountInString(finalAnswer))
+		}
+	}
+
 	feishuStreamsMu.Lock()
 	if feishuStreams[streamID] == state {
 		delete(feishuStreams, streamID)
@@ -1570,6 +1640,58 @@ func (a *Adapter) cardkitCreate(ctx context.Context, accessToken, cardJSON strin
 		return "", fmt.Errorf("parse card_id: %w (raw: %s)", err, string(result.Data))
 	}
 	return data.CardID, nil
+}
+
+// cardkitUpdateCard replaces the entire card entity with a static card JSON.
+// PUT /open-apis/cardkit/v1/cards/:card_id
+// Unlike streaming element writes (which are applied asynchronously and can be
+// lost when streaming_mode is turned off), a full entity update carries the
+// final content inline and is rendered deterministically by the client.
+func (a *Adapter) cardkitUpdateCard(ctx context.Context, accessToken, cardID, cardJSON string, sequence int) error {
+	started := time.Now()
+	payload, _ := json.Marshal(map[string]interface{}{
+		"card": map[string]interface{}{
+			"type": "card_json",
+			"data": cardJSON,
+		},
+		"sequence": sequence,
+	})
+
+	apiURL := a.api("/open-apis/cardkit/v1/cards/%s", cardID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, apiURL, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		logger.Warnf(ctx, "[%s] CardKit full update request failed: card_id=%s seq=%d elapsed_ms=%d err=%v",
+			a.region.Label, cardID, sequence, time.Since(started).Milliseconds(), err)
+		return err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := im.ReadIMResponse(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	var result struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return fmt.Errorf("decode: %w", err)
+	}
+	if result.Code != 0 {
+		logger.Warnf(ctx, "[%s] CardKit full update rejected: card_id=%s seq=%d http_status=%d api_code=%d api_msg=%q elapsed_ms=%d",
+			a.region.Label, cardID, sequence, resp.StatusCode, result.Code, result.Msg, time.Since(started).Milliseconds())
+		return fmt.Errorf("update card error: code=%d msg=%s", result.Code, result.Msg)
+	}
+	logger.Infof(ctx, "[%s] CardKit full update response: card_id=%s seq=%d http_status=%d api_code=%d api_msg=%q elapsed_ms=%d",
+		a.region.Label, cardID, sequence, resp.StatusCode, result.Code, result.Msg, time.Since(started).Milliseconds())
+	return nil
 }
 
 // sendCardByCardID sends a card_id as an interactive message.
