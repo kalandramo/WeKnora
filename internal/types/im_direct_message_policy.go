@@ -22,8 +22,7 @@ type IMDirectMessagePolicy struct {
 	// Enabled is the master switch. False drops every direct message.
 	Enabled bool `json:"enabled" gorm:"not null;default:false"`
 	// AllowedOpenIDs is the JSON encoding of a string slice. It is stored as
-	// text rather than JSONB so the same schema works on PostgreSQL and SQLite,
-	// matching MCPChatScope.Spec.
+	// text rather than JSONB so the same schema works on PostgreSQL and SQLite.
 	AllowedOpenIDs string    `json:"allowed_open_ids" gorm:"type:text;not null;default:'[]'"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`

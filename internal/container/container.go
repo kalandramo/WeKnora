@@ -35,7 +35,6 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/agent/approval"
 	"github.com/Tencent/WeKnora/internal/agent/hitl"
-	"github.com/Tencent/WeKnora/internal/agent/mcpscope"
 	"github.com/Tencent/WeKnora/internal/agent/operations"
 	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/application/repository"
@@ -195,7 +194,6 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(repository.NewGraphSearchEvidenceRepository))
 	must(container.Provide(repository.NewMCPServiceRepository))
 	must(container.Provide(repository.NewMCPToolApprovalRepository))
-	must(container.Provide(repository.NewMCPChatScopeRepository))
 	must(container.Provide(repository.NewIMDirectMessagePolicyRepository))
 	must(container.Provide(repository.NewAgentPromptRepository))
 	must(container.Provide(repository.NewAgentGrantRepository))
@@ -398,9 +396,6 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		return hitl.NewBroker(prompts, rdb, opts...)
 	}))
 	must(container.Provide(service.NewSuspendedRunService))
-	// The chat-scope decorator wraps the MCP policy checker, so every exposure
-	// and execution decision (visibleTools, checkEnabled, Execute, list_servers)
-	// inherits it without a change inside the catalog or the gate.
 	// Direct-message policy is consumed through an IM-local port so the message
 	// layer does not depend on the repository package.
 	must(container.Provide(func(p *repository.IMDirectMessagePolicyRepository) imPkg.DirectMessagePolicyStore {
@@ -408,10 +403,9 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	}))
 	must(container.Provide(func(
 		cfg *config.Config, s interfaces.MCPToolApprovalService, broker *hitl.Broker,
-		grants interfaces.AgentGrantRepository, scopes *repository.MCPChatScopeRepository,
+		grants interfaces.AgentGrantRepository,
 	) *approval.Gate {
-		checker := mcpscope.NewDecorator(&approval.Adapter{Svc: s}, scopes)
-		return approval.NewGate(cfg, checker, broker).WithGrants(grants)
+		return approval.NewGate(cfg, &approval.Adapter{Svc: s}, broker).WithGrants(grants)
 	}))
 	// Expose Gate as MCPApproval interface so AgentService and others can depend on the abstraction.
 	must(container.Provide(func(g *approval.Gate) approval.MCPApproval { return g }))
@@ -769,7 +763,6 @@ func BuildContainer(container *dig.Container) *dig.Container {
 			s.SetSecretHandles(handles)
 		}
 	}))
-	must(container.Provide(handler.NewMCPChatScopeHandler))
 	must(container.Provide(handler.NewIMDirectMessagePolicyHandler))
 	must(container.Invoke(func(
 		sessions *session.Handler, mcp *handler.MCPServiceHandler,

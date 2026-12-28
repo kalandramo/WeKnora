@@ -1,4 +1,4 @@
--- Per-tenant policy for IM direct messages (see sqlite/000063).
+-- Per-tenant policy for IM direct messages (see sqlite/000062).
 -- A row exists only for tenants an operator explicitly configured. Tenants
 -- without a row keep the fail-closed default: every direct message is dropped.
 CREATE TABLE IF NOT EXISTS im_direct_message_policies (
