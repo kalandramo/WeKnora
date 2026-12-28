@@ -1815,8 +1815,8 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 	// is resolved (tenant_id comes from it) and before rate limiting so a denied
 	// sender does not consume the window. Group messages bypass this entirely.
 	if !AllowDirectMessage(ctx, s.directMessagePolicies, msg, channel.TenantID) {
-		logger.Infof(ctx, "[IM] Dropped direct message: tenant=%d user=%s msgid=%s (policy disabled or open_id not allowed)",
-			channel.TenantID, msg.UserID, msg.MessageID)
+		logger.Infof(ctx, "[IM] Dropped direct message: tenant=%d user=%s union_id=%s msgid=%s (policy disabled or sender not allowed)",
+			channel.TenantID, msg.UserID, msg.Extra[UnionIDExtraKey], msg.MessageID)
 		return nil
 	}
 
