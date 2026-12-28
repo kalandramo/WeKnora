@@ -1,4 +1,4 @@
--- Per-tenant policy for IM direct messages (see versioned/000139).
+-- Per-tenant policy for IM direct messages (see versioned/000149).
 -- A row exists only for tenants an operator explicitly configured. Tenants
 -- without a row keep the fail-closed default: every direct message is dropped.
 CREATE TABLE IF NOT EXISTS im_direct_message_policies (
