@@ -163,12 +163,17 @@ COPY --from=browserskill /opt/weknora/browserskill /opt/weknora/browserskill
 # Create a non-root user first
 RUN useradd -m -s /bin/bash appuser
 
-# First, install ca-certificates without mirror to ensure HTTPS works
-RUN apt-get update && \
+# debian:12.12-slim ships without a CA bundle. Borrow it from the builder stage
+# so the very first apt-get talks HTTPS to the mirror: on networks that intercept
+# plain-HTTP egress (returning an authentication portal instead of the signed
+# InRelease), http://deb.debian.org fails with "NOSPLIT".
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN sed -i "s@http://deb.debian.org@https://${APK_MIRROR_ARG:-deb.debian.org}@g" /etc/apt/sources.list.d/debian.sources && \
+    apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-# Then switch to mirror if specified and install other packages
+# Then install the remaining runtime packages (source already switched to HTTPS)
 RUN if [ -n "$APK_MIRROR_ARG" ]; then \
         sed -i "s@http://deb.debian.org@https://${APK_MIRROR_ARG}@g" /etc/apt/sources.list.d/debian.sources; \
     fi && \
