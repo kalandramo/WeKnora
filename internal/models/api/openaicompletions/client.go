@@ -171,9 +171,12 @@ func (c *Client) Chat(ctx context.Context, messages []api.Message, opts *api.Opt
 
 	resp, _, err := c.send(ctx, messages, opts, false)
 	if err != nil {
-		if api.IsMultimodalNotSupportedError(err) {
+		if api.ShouldRetryWithoutImages(opts, err) {
 			logger.Warnf(ctx, "[LLM Request] Model %s does not support multimodal, retrying without images",
 				c.cfg.Endpoint.Model)
+			if retryErr := api.BeforeRetry(ctx, err); retryErr != nil {
+				return nil, retryErr
+			}
 			resp, _, err = c.send(ctx, api.StripImagesFromMessages(messages), opts, false)
 		}
 		if err != nil {
@@ -201,9 +204,13 @@ func (c *Client) ChatStream(
 
 	resp, data, err := c.send(ctx, messages, opts, true)
 	if err != nil {
-		if api.IsMultimodalNotSupportedError(err) {
+		if api.ShouldRetryWithoutImages(opts, err) {
 			logger.Warnf(ctx, "[LLM Stream] Model %s does not support multimodal, retrying without images",
 				c.cfg.Endpoint.Model)
+			if retryErr := api.BeforeRetry(ctx, err); retryErr != nil {
+				cancel()
+				return nil, retryErr
+			}
 			resp, data, err = c.send(ctx, api.StripImagesFromMessages(messages), opts, true)
 		}
 		if err != nil {
@@ -244,6 +251,7 @@ type rawToolCall struct {
 type rawMessage struct {
 	Role             string            `json:"role,omitempty"`
 	Content          messageContent    `json:"content,omitempty"`
+	Refusal          string            `json:"refusal,omitempty"`
 	ReasoningContent string            `json:"reasoning_content,omitempty"`
 	Reasoning        string            `json:"reasoning,omitempty"`
 	ReasoningText    string            `json:"reasoning_text,omitempty"`
@@ -452,6 +460,9 @@ func (c *Client) parseResponse(raw []byte, opts *api.Options) (*types.ChatRespon
 	}
 	choice := env.Choices[0]
 	content, inlineReasoning := splitThinkTags(choice.Message.Content.Text)
+	// Refusals are answer text in a separate protocol field, often with null
+	// content. Preserve them for consumers that only read ChatResponse.Content.
+	content += choice.Message.Refusal
 	result := &types.ChatResponse{
 		Content:          content,
 		ReasoningContent: c.reasoningText(choice.Message),
@@ -607,7 +618,7 @@ func (c *Client) processStream(
 		choice := env.Choices[0]
 		delta := api.Delta{
 			Reasoning:    c.reasoningText(choice.Delta),
-			Content:      dsml.Feed(choice.Delta.Content.Text),
+			Content:      dsml.Feed(choice.Delta.Content.Text + choice.Delta.Refusal),
 			FinishReason: choice.FinishReason,
 		}
 		if len(choice.Delta.ReasoningDetails) > 0 {
