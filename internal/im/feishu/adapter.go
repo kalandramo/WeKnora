@@ -389,7 +389,8 @@ type feishuSender struct {
 }
 
 type feishuSenderID struct {
-	OpenID string `json:"open_id"`
+	OpenID  string `json:"open_id"`
+	UnionID string `json:"union_id"`
 }
 
 // ParseCallback parses a Feishu event callback into a unified IncomingMessage.
@@ -397,10 +398,16 @@ func (a *Adapter) ParseCallback(c *gin.Context) (incoming *im.IncomingMessage, e
 	// Resolve quoted-message context (parent_id) and sender display name once
 	// the message is built, regardless of which message-type branch produced
 	// it. Both lookups are non-fatal and degrade to empty on failure.
-	var parentID, botOpenID, openID, senderType string
+	var parentID, botOpenID, openID, unionID, senderType string
 	defer func() {
 		if incoming == nil {
 			return
+		}
+		if unionID != "" {
+			if incoming.Extra == nil {
+				incoming.Extra = make(map[string]string, 2)
+			}
+			incoming.Extra[im.UnionIDExtraKey] = unionID
 		}
 		if parentID != "" {
 			incoming.Quote = a.FetchQuotedMessage(c.Request.Context(), parentID, botOpenID)
@@ -489,6 +496,7 @@ func (a *Adapter) ParseCallback(c *gin.Context) (incoming *im.IncomingMessage, e
 	if eventBody.Event.Sender != nil {
 		if eventBody.Event.Sender.SenderID != nil {
 			openID = eventBody.Event.Sender.SenderID.OpenID
+			unionID = eventBody.Event.Sender.SenderID.UnionID
 		}
 		senderType = eventBody.Event.Sender.SenderType
 	}

@@ -75,7 +75,7 @@ func (h *IMDirectMessagePolicyHandler) List(c *gin.Context) {
 //
 // Upsert godoc
 // @Summary      设置飞书私聊准入策略
-// @Description  enabled=false 拒绝全部私聊；enabled=true 时仅 allowed_open_ids 内的飞书 open_id 可私聊
+// @Description  enabled=false 拒绝全部私聊；enabled=true 时仅 allowed_open_ids 内的飞书 open_id 或 union_id 可私聊
 // @Tags         即时通讯
 // @Accept       json
 // @Produce      json

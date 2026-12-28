@@ -23,6 +23,8 @@ type IMDirectMessagePolicy struct {
 	Enabled bool `json:"enabled" gorm:"not null;default:false"`
 	// AllowedOpenIDs is the JSON encoding of a string slice. It is stored as
 	// text rather than JSONB so the same schema works on PostgreSQL and SQLite.
+	// Entries may be app-scoped open_ids or platform-wide union_ids; the field
+	// name is retained for compatibility with existing rows and API clients.
 	AllowedOpenIDs string    `json:"allowed_open_ids" gorm:"type:text;not null;default:'[]'"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`

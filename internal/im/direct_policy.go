@@ -2,6 +2,7 @@ package im
 
 import (
 	"context"
+	"strings"
 
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -16,7 +17,12 @@ type DirectMessagePolicyStore interface {
 // AllowDirectMessage decides whether a message may continue through the IM
 // pipeline. Group messages are untouched. For direct messages the policy is
 // fail-closed: a missing store, a missing tenant, a missing row, a read error,
-// a disabled switch, an unreadable allowlist or a non-member open_id all deny.
+// a disabled switch, an unreadable allowlist or a non-member identifier all deny.
+//
+// An allowlist entry matches either the message's app-scoped UserID (Feishu
+// open_id) or its platform-wide UnionIDExtraKey (Feishu union_id). Keeping both
+// lets operators use the easier-to-obtain union_id without breaking existing
+// open_id entries, and lets platforms without union_id keep working unchanged.
 func AllowDirectMessage(
 	ctx context.Context, store DirectMessagePolicyStore, msg *IncomingMessage, tenantID uint64,
 ) bool {
@@ -39,8 +45,13 @@ func AllowDirectMessage(
 	if err != nil {
 		return false
 	}
+	unionID := strings.TrimSpace(msg.Extra[UnionIDExtraKey])
 	for _, id := range ids {
-		if id == msg.UserID {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if id == msg.UserID || (unionID != "" && id == unionID) {
 			return true
 		}
 	}

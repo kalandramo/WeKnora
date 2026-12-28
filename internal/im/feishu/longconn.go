@@ -223,10 +223,14 @@ func convertEvent(region Region, botOpenID string, event *larkim.P2MessageReceiv
 
 	// Sender info
 	openID := ""
+	unionID := ""
 	senderType := ""
 	if event.Event.Sender != nil {
-		if event.Event.Sender.SenderId != nil && event.Event.Sender.SenderId.OpenId != nil {
-			openID = *event.Event.Sender.SenderId.OpenId
+		if event.Event.Sender.SenderId != nil {
+			if event.Event.Sender.SenderId.OpenId != nil {
+				openID = *event.Event.Sender.SenderId.OpenId
+			}
+			unionID = ptrStr(event.Event.Sender.SenderId.UnionId)
 		}
 		if event.Event.Sender.SenderType != nil {
 			senderType = *event.Event.Sender.SenderType
@@ -268,9 +272,12 @@ func convertEvent(region Region, botOpenID string, event *larkim.P2MessageReceiv
 		// im/sender_acl.go). Feishu uses "bot" — not "app" — for messages
 		// posted by a bot identity, so both must be reported verbatim.
 		if incoming.Extra == nil {
-			incoming.Extra = make(map[string]string, 1)
+			incoming.Extra = make(map[string]string, 2)
 		}
 		incoming.Extra[im.SenderTypeExtraKey] = senderType
+		if unionID != "" {
+			incoming.Extra[im.UnionIDExtraKey] = unionID
+		}
 
 		// Feishu topics have their own ID ("omt_..."). Use it so each topic
 		// maps to one session on the long-connection path; non-topic events
